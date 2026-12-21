@@ -1,0 +1,241 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 WebUSB Test</title>
+
+<style>
+body {
+  font-family: Arial, sans-serif;
+  background: #111827;
+  color: white;
+  max-width: 650px;
+  margin: 40px auto;
+  padding: 20px;
+}
+
+section {
+  background: #1f2937;
+  padding: 20px;
+  border-radius: 12px;
+  margin: 20px 0;
+}
+
+button {
+  padding: 10px 18px;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+  margin: 5px;
+}
+
+#log {
+  background: #030712;
+  padding: 15px;
+  height: 180px;
+  overflow-y: auto;
+  font-family: monospace;
+  white-space: pre-wrap;
+}
+
+</style>
+</head>
+
+<body>
+
+<h1>ESP32 WebUSB Lab</h1>
+
+<section>
+  <h2>USB Connection</h2>
+  <button onclick="connectDevice()">Connect</button>
+  <button onclick="disconnectDevice()">Disconnect</button>
+  <p id="status">Disconnected</p>
+</section>
+
+<section>
+  <h2>Communication</h2>
+  <button onclick="sendPing()">Send PING</button>
+  <p>Counter: <strong id="counter">--</strong></p>
+</section>
+
+<section>
+  <h2>Terminal</h2>
+  <div id="log"></div>
+</section>
+
+<script>
+
+let device = null;
+let inputEndpoint = null;
+let outputEndpoint = null;
+let interfaceNumber = null;
+let reading = false;
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+function log(message) {
+  const box = document.getElementById("log");
+  box.textContent += message + "\n";
+  box.scrollTop = box.scrollHeight;
+}
+
+async function connectDevice() {
+
+  try {
+
+    device = await navigator.usb.requestDevice({
+      filters: [{ vendorId: 0x303A }]
+    });
+
+    await device.open();
+
+    if (!device.configuration) {
+      await device.selectConfiguration(1);
+    }
+
+    const iface = device.configuration.interfaces.find(
+      i => i.alternates.some(
+        a => a.interfaceClass === 0xFF
+      )
+    );
+
+    if (!iface) {
+      throw new Error("WebUSB interface not found");
+    }
+
+    interfaceNumber = iface.interfaceNumber;
+
+    await device.claimInterface(interfaceNumber);
+
+    const alt = iface.alternates.find(
+      a => a.interfaceClass === 0xFF
+    );
+
+    inputEndpoint = alt.endpoints.find(
+      e => e.direction === "in"
+    );
+
+    outputEndpoint = alt.endpoints.find(
+      e => e.direction === "out"
+    );
+
+    if (!inputEndpoint || !outputEndpoint) {
+      throw new Error("USB endpoints not found");
+    }
+
+    // Tell the firmware that the browser is connected
+    await device.controlTransferOut({
+      requestType: "class",
+      recipient: "interface",
+      request: 0x22,
+      value: 1,
+      index: interfaceNumber
+    });
+
+    document.getElementById("status").textContent =
+      "Connected: " + device.productName;
+
+    log("USB connected");
+
+    reading = true;
+    readLoop();
+
+  } catch (error) {
+    log("ERROR: " + error.message);
+  }
+}
+
+async function sendMessage(message) {
+
+  if (!device || !device.opened) return;
+
+  const data = encoder.encode(message + "\n");
+
+  await device.transferOut(
+    outputEndpoint.endpointNumber,
+    data
+  );
+}
+
+async function sendPing() {
+
+  await sendMessage("PING");
+  log("> PING");
+
+}
+
+async function readLoop() {
+
+  while (reading && device && device.opened) {
+
+    try {
+
+      const result = await device.transferIn(
+        inputEndpoint.endpointNumber,
+        64
+      );
+
+      if (result.status !== "ok") {
+        throw new Error("USB read failed");
+      }
+
+      if (result.data && result.data.byteLength) {
+
+        const message = decoder.decode(result.data);
+
+        for (const line of message.split(/\r?\n/)) {
+
+          if (!line) continue;
+
+          log("< " + line);
+
+          if (line.startsWith("COUNT,")) {
+            document.getElementById("counter").textContent =
+              line.split(",")[1];
+          }
+        }
+      }
+
+    } catch (error) {
+
+      log("READ ERROR: " + error.message);
+      reading = false;
+
+    }
+  }
+}
+
+async function disconnectDevice() {
+
+  reading = false;
+
+  if (device && device.opened) {
+
+    try {
+      await device.controlTransferOut({
+        requestType: "class",
+        recipient: "interface",
+        request: 0x22,
+        value: 0,
+        index: interfaceNumber
+      });
+
+      await device.close();
+
+    } catch (error) {
+      log("Disconnect: " + error.message);
+    }
+  }
+
+  device = null;
+
+  document.getElementById("status").textContent =
+    "Disconnected";
+}
+
+</script>
+</body>
+</html>
